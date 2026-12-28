@@ -1,0 +1,36 @@
+name: Verify release signing configuration
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - updater/public.pem
+      - .github/workflows/verify-signing.yml
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Verify key pair and test signature without printing private key
+        shell: bash
+        env:
+          UPDATE_SIGNING_KEY_PEM: ${{ secrets.UPDATE_SIGNING_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          test -n "$UPDATE_SIGNING_KEY_PEM"
+          printf '%s\n' "$UPDATE_SIGNING_KEY_PEM" > "$work/key.pem"
+          openssl pkey -in "$work/key.pem" -pubout -outform DER > "$work/derived.der"
+          openssl pkey -pubin -in updater/public.pem -outform DER > "$work/expected.der"
+          cmp "$work/derived.der" "$work/expected.der"
+          printf 'Ladybird Windows signing verification\n' > "$work/message"
+          openssl dgst -sha256 -sign "$work/key.pem" -out "$work/signature" "$work/message"
+          openssl dgst -sha256 -verify updater/public.pem -signature "$work/signature" "$work/message"
