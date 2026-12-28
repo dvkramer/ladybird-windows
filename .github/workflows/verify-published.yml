@@ -75,6 +75,28 @@ jobs:
             if (-not (Test-Path $marker)) { throw 'Launcher update worker did not complete its signed latest check' }
             if ((Get-Content "$root/current.txt").Trim() -ne $m.version) { throw 'Unexpected same-version change' }
             Write-Host 'Signed same-version update check passed'
+            # Diagnose the non-headless startup path separately on this CI runner.
+            # Test the default launch with no arguments first, then compare a direct launch if it exits.
+            $normal = Start-Process "$root/LadybirdWindows.exe" -PassThru
+            $normal.WaitForExit(10000) | Out-Null
+            if (-not $normal.HasExited -or $normal.ExitCode -ne 0) { throw 'Default launcher returned an error' }
+            Start-Sleep -Seconds 8
+            $gui = Get-CimInstance Win32_Process -Filter "Name='ladybird.exe'" | Where-Object { $_.ExecutablePath -eq $childPath } | Select-Object -First 1
+            if ($gui) {
+              $childId = $gui.ProcessId
+              Write-Host 'Default installed launcher starts a persistent GUI browser process'
+            } else {
+              $direct = Start-Process $childPath -PassThru -WorkingDirectory (Split-Path $childPath) -RedirectStandardOutput "$dir/gui-out.txt" -RedirectStandardError "$dir/gui-err.txt"
+              if ($direct.WaitForExit(8000)) {
+                Write-Host "Direct GUI browser exited with code $($direct.ExitCode)"
+                Get-Content "$dir/gui-err.txt" -ErrorAction SilentlyContinue
+                Get-Content "$dir/gui-out.txt" -ErrorAction SilentlyContinue
+                Write-Host '::warning::Interactive GUI could not be validated on this hosted runner; direct executable also exited'
+              } else {
+                $direct.Kill($true)
+                throw 'Direct GUI browser persists but default launcher did not; investigate launcher'
+              }
+            }
           } finally {
             if ($childId) { Stop-Process -Id $childId -Force -ErrorAction SilentlyContinue }
             Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root + '\',[StringComparison]::OrdinalIgnoreCase) -and $_.Name -ne 'unins000.exe' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
