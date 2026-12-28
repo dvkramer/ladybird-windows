@@ -1,0 +1,10 @@
+# Maintainer guide
+
+## Initial maintainer setup
+The repository has a dedicated RSA 3072-bit public verification key in `updater/public.pem`. The maintainer must configure its matching private PEM as the repository Actions secret `UPDATE_SIGNING_KEY_PEM`; never commit or distribute the private key. The publish job validates that the secret matches the committed public key before signing manifests. Manual workflow dispatch defaults to a test build only; select Publish signed release after the key is configured. Scheduled builds publish only after all Windows tests pass. No paid runners, certificate, or storefront needed. If a dependency job times out, rerun it to reuse the partial cache. Public Actions schedules may be disabled after extended inactivity; inspect the workflow run history.
+
+## Security and maintenance
+The updater rejects invalid signatures, unexpected repositories, architectures, non-newer versions, asset names, mismatched SHA-256 and unsafe archives. The embedded trust key is fixed; changing it requires a new installer. Old version directories are retained so an in-use copy is never removed; uninstall removes the installed program directories (not user browser profiles). This is initially x64, not ARM64. Tests exercise signature verification, invalid feed metadata, version ordering, unsafe Windows archive names, crash recovery, a TLS-hosted signed update, corrupt download rejection and preservation of the previous install. The Windows CI test uses the actual packaged browser ZIP rather than the small local fixture. A real upgrade between two shipped versions, with an existing browser profile, still needs Windows validation. The inaugural Windows build, package tests, update integration tests, and signing/publishing job passed for 2026.52.1. The independent published-installer smoke workflow checks the installed launcher and public assets; inspect its run history for results.
+
+## Build and publishing
+Only tagged upstream alpha releases feed the managed channel. The Windows build and package smoke tests gate isolated signing and publishing. Build provenance and SHA-256 checksums accompany releases.
