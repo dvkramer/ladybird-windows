@@ -1,0 +1,80 @@
+name: 'Set up the Windows toolchain'
+description: 'Installs what the upstream Windows CI job installs: Python env, LLVM/clang-cl, ccache, sccache, pkg-config, Rust and wasm-tools'
+
+inputs:
+  source_dir:
+    description: 'Ladybird checkout'
+    required: false
+    default: 'C:\lb'
+
+runs:
+  using: 'composite'
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.12'
+
+    - name: Set up the Ladybird Python environment
+      shell: bash
+      working-directory: ${{ inputs.source_dir }}
+      run: |
+        python_bin=$(python Meta/Utils/python_environment.py --print-bin | tr -d '\r')
+        echo "${python_bin}" >> "$GITHUB_PATH"
+        echo "Python environment: ${python_bin}"
+
+    - name: Install build tools
+      shell: bash
+      run: |
+        choco install -y --no-progress ccache sccache pkgconfiglite
+
+        # A pinned LLVM, independent of the one in the runner image: the C++ standard library of the
+        # runner's Visual Studio rejects older Clang versions (STL1000), and upstream's CI uses Clang 22.
+        choco install -y --no-progress --force --allow-downgrade llvm --version="${LLVM_VERSION}"
+        echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
+        VERSION_LINE=$("/c/Program Files/LLVM/bin/clang-cl.exe" --version | head -1)
+        echo "${VERSION_LINE}"
+        if [[ "${VERSION_LINE}" != *"clang version ${LLVM_VERSION}"* ]]; then
+          echo "::error::Expected clang-cl ${LLVM_VERSION}, got: ${VERSION_LINE}"
+          exit 1
+        fi
+
+    - name: Install the pinned Rust toolchain
+      shell: bash
+      working-directory: ${{ inputs.source_dir }}
+      run: |
+        if rustup toolchain install && cargo --version && rustc --version; then
+          exit 0
+        fi
+
+        # As in upstream's CI: a runner image can come with a partly installed copy of the pinned toolchain, with
+        # files rustup doesn't know about ("detected conflict"), which rustup can't repair. Reinstall it from scratch.
+        CHANNEL=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml | tr -d '\r')
+        if [ -z "${CHANNEL}" ]; then
+          echo "::error::Could not determine the pinned Rust channel"
+          exit 1
+        fi
+        echo "Reinstalling Rust toolchain ${CHANNEL} from scratch"
+        rustup toolchain uninstall "${CHANNEL}" || rm -rf "$(rustup show home)/toolchains/${CHANNEL}"-*
+        rustup toolchain install
+        cargo --version
+        rustc --version
+
+    # Extracted with PowerShell's Expand-Archive: runner images from December 2026 on no longer ship unzip.
+    - name: Install wasm-tools
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $name = "wasm-tools-$env:WASM_TOOLS_VERSION-x86_64-windows"
+        $url = "https://github.com/bytecodealliance/wasm-tools/releases/download/v$env:WASM_TOOLS_VERSION/$name.zip"
+        $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+        $dest = Join-Path $env:RUNNER_TEMP 'wasm-tools'
+        for ($attempt = 1; ; $attempt++) {
+            curl.exe --fail --location --output $zip $url
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 4) { throw 'wasm-tools download failed' }
+            Start-Sleep -Seconds ($attempt * 10)
+        }
+        Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP -Force
+        Move-Item (Join-Path $env:RUNNER_TEMP $name) $dest
+        if (-not (Test-Path (Join-Path $dest 'wasm-tools.exe'))) { throw "wasm-tools.exe is missing from $name.zip" }
+        Add-Content -Path $env:GITHUB_PATH -Value $dest

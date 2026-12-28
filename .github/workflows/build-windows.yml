@@ -1,0 +1,505 @@
+name: Windows Build
+
+# Unofficial native alpha builds; pipeline adapted from ElRobaMichis (MIT).
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Upstream alpha version (empty: latest upstream release)'
+        type: string
+        default: ''
+      publish:
+        description: 'Publish signed release (requires configured signing secret)'
+        type: boolean
+        default: false
+
+# Least privilege: only the job that publishes the release can write, and attest what it publishes.
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build
+  cancel-in-progress: false
+
+env:
+  # Short path: vcpkg (Qt in particular) breaks on long paths under the default workspace.
+  LADYBIRD_SOURCE_DIR: 'C:\lb'
+  LB: 'C:/lb'
+  VCPKG_BINARY_CACHE: 'C:/lb/Build/caches/vcpkg-binary-cache'
+  CCACHE_DIR: 'C:/lb-cache/ccache'
+  SCCACHE_DIR: 'C:/lb-cache/sccache'
+  SCCACHE_CACHE_SIZE: '2G'
+  SCCACHE_IDLE_TIMEOUT: '0'
+  CCACHE_COMPILERCHECK: '%compiler% -v'
+  WASM_TOOLS_VERSION: '1.243.0'
+  # Must be at least the Clang version that the runner's Visual Studio C++ standard library requires.
+  LLVM_VERSION: '22.1.8'
+
+jobs:
+  check-upstream:
+    name: Decide what to build
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.decide.outputs.should_build }}
+      kind: ${{ steps.decide.outputs.kind }}
+      version: ${{ steps.decide.outputs.version }}
+      sha: ${{ steps.decide.outputs.sha }}
+      short_sha: ${{ steps.decide.outputs.short_sha }}
+      date: ${{ steps.decide.outputs.date }}
+      tag: ${{ steps.decide.outputs.tag }}
+      package: ${{ steps.decide.outputs.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Verify signing public key
+        run: openssl pkey -pubin -in updater/public.pem -noout
+      - name: Decide what to build
+        id: decide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version || '' }}
+        run: |
+          set -euo pipefail
+          UPSTREAM=LadybirdBrowser/ladybird
+          has_release() { gh release view "$1" --repo "${REPO}" > /dev/null 2>&1; }
+
+          KIND=nightly
+          VERSION=""
+          REF="master"
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            KIND=release
+            VERSION="${INPUT_VERSION}"
+          else
+            # A new upstream release without a Windows build takes priority over the nightly.
+            LATEST=$(gh api "repos/${UPSTREAM}/releases/latest" --jq '.tag_name' 2> /dev/null || true)
+            if [[ -n "${LATEST}" ]]; then
+              echo "Upstream release ${LATEST} has no Windows build yet."
+              KIND=release
+              VERSION="${LATEST}"
+            fi
+          fi
+
+          if [[ "${KIND}" != "release" ]]; then echo "No upstream release found" >&2; exit 1; fi
+          if [[ "${KIND}" == "release" ]]; then
+            if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::The version must look like 2026.47.7, not '${VERSION}'"
+              exit 1
+            fi
+            REF="${VERSION}"
+          fi
+
+          # The commits endpoint resolves branches, tags and hashes alike.
+          SHA=$(gh api "repos/${UPSTREAM}/commits/${REF}" --jq '.sha')
+          SHORT_SHA="${SHA:0:7}"
+          DATE=$(date -u +%Y%m%d)
+
+          if [[ "${KIND}" == "release" ]]; then
+            TAG="${VERSION}-windows"
+            PACKAGE="ladybird-${VERSION}-windows-x86_64-unofficial"
+            ALREADY_BUILT=false
+            has_release "${TAG}" && ALREADY_BUILT=true
+          else
+            TAG="nightly-${DATE}-${SHORT_SHA}"
+            PACKAGE="ladybird-nightly-windows-x86_64-${DATE}-${SHORT_SHA}"
+            LAST_NIGHTLY=$(gh release list --repo "${REPO}" --limit 50 --json tagName \
+              --jq '[.[].tagName | select(startswith("nightly-"))][0] // ""' || true)
+            echo "Latest nightly: ${LAST_NIGHTLY:-none}"
+            ALREADY_BUILT=false
+            [[ -n "${LAST_NIGHTLY}" && "${LAST_NIGHTLY##*-}" == "${SHORT_SHA}" ]] && ALREADY_BUILT=true
+          fi
+
+          SHOULD_BUILD=true
+          if [[ "${ALREADY_BUILT}" == "true" ]]; then
+            echo "Already published ${TAG}. Skipping."
+            SHOULD_BUILD=false
+          fi
+
+
+          echo "Building ${KIND} ${VERSION:-from ${REF}} at ${SHA} as ${TAG}"
+          {
+            echo "should_build=${SHOULD_BUILD}"
+            echo "kind=${KIND}"
+            echo "version=${VERSION}"
+            echo "sha=${SHA}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "date=${DATE}"
+            echo "tag=${TAG}"
+            echo "package=${PACKAGE}"
+          } >> "$GITHUB_OUTPUT"
+
+  # Builds the vcpkg dependencies (Qt, Skia, ICU, ANGLE, ...) into the binary cache.
+  # Skipped when the cache already matches this commit's vcpkg manifest.
+  deps:
+    name: Build dependencies (vcpkg)
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 360
+    outputs:
+      vcpkg_key: ${{ steps.key.outputs.key }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout this repository (for the local actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Checkout Ladybird
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+          git init "${LB}"
+          cd "${LB}"
+          git remote add origin https://github.com/LadybirdBrowser/ladybird.git
+          git fetch --depth 1 origin "${{ needs.check-upstream.outputs.sha }}"
+          git checkout --detach FETCH_HEAD
+          git log -1 --oneline
+
+      - name: Compute the vcpkg cache key
+        id: key
+        working-directory: C:\lb
+        run: |
+          # Object ids of the manifest, its configuration and the triplets/overlay ports.
+          HASH=$(git rev-parse HEAD:vcpkg.json HEAD:vcpkg-configuration.json HEAD:Meta/CMake/vcpkg | sha256sum | cut -c1-16)
+          PREFIX="vcpkg-windows-x64-release-${ImageOS}"
+          echo "prefix=${PREFIX}" >> "$GITHUB_OUTPUT"
+          echo "key=${PREFIX}-${HASH}" >> "$GITHUB_OUTPUT"
+
+      # An exact hit means a previous run already built every dependency of this manifest.
+      # Otherwise start from the closest partial or older cache: vcpkg only rebuilds what changed.
+      - name: Restore the vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.VCPKG_BINARY_CACHE }}
+          key: ${{ steps.key.outputs.key }}
+          restore-keys: |
+            ${{ steps.key.outputs.key }}-
+            ${{ steps.key.outputs.prefix }}-
+
+      - name: Set up the toolchain
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/setup-windows-toolchain
+
+      - name: Set up the Visual Studio environment
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Prefer the standalone LLVM over the one bundled with Visual Studio
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        run: echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
+
+      - name: Configure (builds the vcpkg dependencies)
+        id: configure
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        working-directory: C:\lb
+        timeout-minutes: 320
+        shell: pwsh
+        run: |
+          clang-cl --version
+          python Meta/ladybird.py vcpkg --preset Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Ladybird's vcpkg checkout, not the one the Visual Studio environment points VCPKG_ROOT to.
+          $env:VCPKG_ROOT = Join-Path $PWD 'Build/vcpkg-release'
+          # Same options as the build job, so that both resolve the same vcpkg features.
+          cmake --preset Release -B Build/release -DLADYBIRD_BASELINE_CPU_TARGET=ON -DLADYBIRD_ENABLE_UPDATE_CHECK=OFF
+          if ($LASTEXITCODE -ne 0) {
+            Get-ChildItem -Recurse -Filter '*.log' Build/release -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -like 'vcpkg-manifest-install*' } |
+              ForEach-Object { Get-Content $_.FullName -Tail 200 }
+            exit $LASTEXITCODE
+          }
+
+      - name: Upload vcpkg logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vcpkg-logs
+          path: |
+            C:/lb/Build/release/vcpkg-manifest-install.log
+            C:/lb/Build/release/vcpkg_installed/vcpkg/blds/*/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Save the complete vcpkg binary cache
+        if: steps.configure.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.VCPKG_BINARY_CACHE }}
+          key: ${{ steps.key.outputs.key }}
+
+      # Saved after a failure or a timeout too, so that the next run resumes where this one stopped.
+      - name: Save the partial vcpkg binary cache
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true' && steps.configure.outcome != 'success' && steps.configure.outcome != 'skipped'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.VCPKG_BINARY_CACHE }}
+          key: ${{ steps.key.outputs.key }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
+
+  build:
+    name: Build Ladybird (Windows x86_64)
+    needs: [check-upstream, deps]
+    if: needs.check-upstream.outputs.should_build == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      KIND: ${{ needs.check-upstream.outputs.kind }}
+      LB_VERSION: ${{ needs.check-upstream.outputs.version }}
+      UPSTREAM_SHA: ${{ needs.check-upstream.outputs.sha }}
+      SHORT_SHA: ${{ needs.check-upstream.outputs.short_sha }}
+      BUILD_DATE: ${{ needs.check-upstream.outputs.date }}
+      RELEASE_TAG: ${{ needs.check-upstream.outputs.tag }}
+      PACKAGE: ${{ needs.check-upstream.outputs.package }}
+    steps:
+      - name: Checkout this repository (for the local actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Checkout Ladybird
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+          git init "${LB}"
+          cd "${LB}"
+          git remote add origin https://github.com/LadybirdBrowser/ladybird.git
+          git fetch --depth 1 origin "${UPSTREAM_SHA}"
+          git checkout --detach FETCH_HEAD
+          git log -1 --oneline
+
+      # Small Windows fixes that upstream does not have yet. Each patch explains what it changes and why.
+      # A patch that no longer applies fails the build instead of being skipped.
+      # A directory in patches/ holds versions of one fix for different upstream sources (releases can lag
+      # behind master); exactly the first version that applies is used, and none applying fails the build.
+      - name: Apply the patches in patches/
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apply() { git -C "${LB}" apply --verbose "$(cygpath -m "${PWD}/$1")"; }
+          fits() { git -C "${LB}" apply --check "$(cygpath -m "${PWD}/$1")" 2> /dev/null; }
+          for entry in patches/*; do
+            if [[ -d "${entry}" ]]; then
+              chosen=""
+              for variant in "${entry}"/*.patch; do
+                if fits "${variant}"; then chosen="${variant}"; break; fi
+              done
+              if [[ -z "${chosen}" ]]; then
+                echo "::error::No version of ${entry} applies to this upstream source"
+                for variant in "${entry}"/*.patch; do
+                  echo "--- ${variant}"
+                  git -C "${LB}" apply --check --verbose "$(cygpath -m "${PWD}/${variant}")" || true
+                done
+                exit 1
+              fi
+              echo "Applying ${chosen}"
+              apply "${chosen}"
+            elif [[ "${entry}" == *.patch ]]; then
+              echo "Applying ${entry}"
+              apply "${entry}"
+            fi
+          done
+          git -C "${LB}" status --short
+
+      - name: Restore the vcpkg binary cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.VCPKG_BINARY_CACHE }}
+          key: ${{ needs.deps.outputs.vcpkg_key }}
+          restore-keys: ${{ needs.deps.outputs.vcpkg_key }}-
+
+      - name: Restore the compiler caches
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.CCACHE_DIR }}
+            ${{ env.SCCACHE_DIR }}
+          key: compilers-windows-x64-release-${{ env.UPSTREAM_SHA }}
+          restore-keys: compilers-windows-x64-release-
+
+      - name: Set up the toolchain
+        uses: ./.github/actions/setup-windows-toolchain
+
+      - name: Set up the Visual Studio environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Prefer the standalone LLVM over the one bundled with Visual Studio
+        run: echo "C:\Program Files\LLVM\bin" >> "$GITHUB_PATH"
+
+      # The update check is off: it would point Windows users to official releases that have no Windows build.
+      - name: Configure
+        working-directory: C:\lb
+        timeout-minutes: 120
+        shell: pwsh
+        run: |
+          clang-cl --version
+          ccache -M 3G
+          ccache -z
+          python Meta/ladybird.py vcpkg --preset Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Ladybird's vcpkg checkout, not the one the Visual Studio environment points VCPKG_ROOT to.
+          $env:VCPKG_ROOT = Join-Path $PWD 'Build/vcpkg-release'
+          $cmakeArgs = @('--preset', 'Release', '-B', 'Build/release',
+            '-DLADYBIRD_BASELINE_CPU_TARGET=ON', '-DLADYBIRD_ENABLE_UPDATE_CHECK=OFF')
+          if ($env:LB_VERSION) { $cmakeArgs += "-DLADYBIRD_VERSION=$env:LB_VERSION" }
+          cmake @cmakeArgs
+          exit $LASTEXITCODE
+
+      # Only what the package contains; the test suites are not needed for it. Upstream installs WebDriver with the browser.
+      - name: Build
+        working-directory: C:\lb
+        timeout-minutes: 300
+        shell: pwsh
+        run: |
+          $targets = @('ladybird', 'WebDriver')
+          Write-Host "Building: $($targets -join ', ')"
+          cmake --build Build/release --target @targets
+          exit $LASTEXITCODE
+
+      - name: Compiler cache stats
+        if: always()
+        run: ccache -s || true
+
+      - name: Save the compiler caches
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.CCACHE_DIR }}
+            ${{ env.SCCACHE_DIR }}
+          key: compilers-windows-x64-release-${{ env.UPSTREAM_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Mozilla's root certificates, as extracted and published by the curl project. The patched RequestServer
+      # trusts them in addition to the Windows certificate store (see patches/).
+      - name: Download the Mozilla CA bundle
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4; do
+            curl --fail --silent --show-error --location --output "${RUNNER_TEMP}/cacert.pem" https://curl.se/ca/cacert.pem &&
+              curl --fail --silent --show-error --location --output "${RUNNER_TEMP}/cacert.pem.sha256" https://curl.se/ca/cacert.pem.sha256 &&
+              break
+            [ "${attempt}" -eq 4 ] && { echo "::error::Could not download the CA bundle"; exit 1; }
+            sleep $((attempt * 10))
+          done
+          cd "${RUNNER_TEMP}"
+          sha256sum --check cacert.pem.sha256
+          grep -m1 '^## Certificate data from Mozilla as of' cacert.pem
+
+      - name: Package
+        shell: pwsh
+        run: >-
+          ./.github/scripts/package-windows.ps1
+          -BuildDir C:/lb/Build/release -SourceDir C:/lb
+          -OutDir "$env:RUNNER_TEMP" -Name "$env:PACKAGE"
+          -Version "$env:LB_VERSION" -UpstreamSha "$env:UPSTREAM_SHA"
+          -CaBundle "$env:RUNNER_TEMP/cacert.pem"
+          -Repository "${{ github.repository }}"
+
+      - name: Test the portable browser
+        timeout-minutes: 20
+        shell: pwsh
+        run: >-
+          ./.github/scripts/test-package.ps1
+          -PackageDir "$env:RUNNER_TEMP/$env:PACKAGE"
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.25.5'
+          cache: false
+      - name: Test updater with the real packaged Windows browser
+        shell: pwsh
+        working-directory: updater
+        timeout-minutes: 20
+        run: |
+          $env:LADYBIRD_TEST_ZIP = "$env:RUNNER_TEMP/$env:PACKAGE.zip"
+          if (!(Test-Path $env:LADYBIRD_TEST_ZIP)) { throw 'Missing package for update integration test' }
+          go test -v ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build managed installer
+        shell: pwsh
+        run: |
+          $iscc = 'C:/Program Files (x86)/Inno Setup 6/ISCC.exe'
+          if (-not (Test-Path $iscc)) { choco install -y --no-progress innosetup --version=6.7.1 }
+          ./updater/make-managed.ps1 -PackageDir "$env:RUNNER_TEMP/$env:PACKAGE" -Version $env:LB_VERSION -OutDir $env:RUNNER_TEMP -InnoSetupCompiler $iscc
+      - name: Test managed installer
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          $installer = "$env:RUNNER_TEMP/ladybird-windows-setup.exe"
+          $root = Join-Path $env:LOCALAPPDATA 'LadybirdWindowsDVK'
+          $p = Start-Process $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'Installation failed' }
+          if (!(Test-Path "$root/LadybirdWindows.exe")) { throw 'Missing launcher' }
+          if ((Get-Content "$root/current.txt").Trim() -ne $env:LB_VERSION) { throw 'Wrong initial version' }
+          ./.github/scripts/test-package.ps1 -PackageDir "$root/versions/$env:LB_VERSION"
+          $p = Start-Process "$root/unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'Uninstallation failed' }
+      - name: Upload tested packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-package
+          path: |
+            ${{ runner.temp }}/${{ env.PACKAGE }}.zip
+            ${{ runner.temp }}/ladybird-windows-setup.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    name: Sign and publish verified release
+    needs: [check-upstream, build]
+    if: needs.check-upstream.outputs.should_build == 'true' && (github.event_name == 'schedule' || inputs.publish == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.check-upstream.outputs.version }}
+      PACKAGE: ${{ needs.check-upstream.outputs.package }}
+      UPSTREAM_SHA: ${{ needs.check-upstream.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: windows-package
+          path: dist
+      - name: Sign update manifest
+        env:
+          UPDATE_SIGNING_KEY_PEM: ${{ secrets.UPDATE_SIGNING_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          test -n "$UPDATE_SIGNING_KEY_PEM" || { echo 'Configure UPDATE_SIGNING_KEY_PEM before publishing'; exit 1; }
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$UPDATE_SIGNING_KEY_PEM" > "$key"
+          openssl pkey -in "$key" -pubout -out "$key.pub"
+          cmp <(openssl pkey -pubin -in updater/public.pem -outform DER) <(openssl pkey -pubin -in "$key.pub" -outform DER)
+          rm "$key.pub"
+          python updater/manifest.py "$VERSION" "dist/$PACKAGE.zip" > dist/update.json
+          openssl dgst -sha256 -sign "$key" -out dist/update.sig dist/update.json
+          openssl dgst -sha256 -verify updater/public.pem -signature dist/update.sig dist/update.json
+          (cd dist; sha256sum *.zip *.exe update.json update.sig > SHA256SUMS.txt)
+      - name: Attest artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: dist/*
+      - name: Publish release (once only)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="$VERSION-windows"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo 'Release exists; not overwriting signed assets'; exit 1; fi
+          printf 'Unofficial native Windows x64 build, based on upstream commit %s.\n\nInstall using ladybird-windows-setup.exe for automatic verified updates, or download the portable ZIP. Experimental alpha; not affiliated with Ladybird Browser Initiative. Windows may warn about unsigned executables.\n' "$UPSTREAM_SHA" > notes.md
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --latest --title "Ladybird $VERSION for Windows (unofficial)" --notes-file notes.md dist/*
