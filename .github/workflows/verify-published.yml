@@ -1,0 +1,77 @@
+name: Verify published Windows installer
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-published.yml']
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Verify public downloads and exercise installed launcher
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://github.com/dvkramer/ladybird-windows/releases/latest/download/'
+          $dir = Join-Path $env:RUNNER_TEMP 'published-ladybird'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          function Download([string]$Url, [string]$Name) {
+            curl.exe -fsSL --retry 3 --max-time 180 $Url -o (Join-Path $dir $Name)
+            if ($LASTEXITCODE -ne 0) { throw "Public download failed: $Name" }
+          }
+          Download "${base}update.json" 'update.json'
+          Download "${base}update.sig" 'update.sig'
+          Download "${base}SHA256SUMS.txt" 'SHA256SUMS.txt'
+          $raw = [IO.File]::ReadAllBytes("$dir/update.json")
+          $sig = [IO.File]::ReadAllBytes("$dir/update.sig")
+          $rsa = [Security.Cryptography.RSA]::Create()
+          $rsa.ImportFromPem([IO.File]::ReadAllText("$PWD/updater/public.pem"))
+          if (-not $rsa.VerifyData($raw,$sig,[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.RSASignaturePadding]::Pkcs1)) { throw 'Published manifest signature invalid' }
+          $m = [Text.Encoding]::UTF8.GetString($raw) | ConvertFrom-Json
+          if ($m.schema -ne '1' -or $m.repo -ne 'dvkramer/ladybird-windows' -or $m.arch -ne 'x86_64' -or $m.version -notmatch '^\d{4}\.\d{1,2}\.\d{1,4}$' -or $m.asset -ne "ladybird-$($m.version)-windows-x86_64-unofficial.zip") { throw 'Unexpected published manifest' }
+          $tagBase = "https://github.com/dvkramer/ladybird-windows/releases/download/$($m.version)-windows/"
+          Download "$tagBase$($m.asset)" $m.asset
+          Download "${tagBase}ladybird-windows-setup.exe" 'ladybird-windows-setup.exe'
+          if ((Get-FileHash "$dir/$($m.asset)" -Algorithm SHA256).Hash -ne $m.sha256) { throw 'Published ZIP signature hash mismatch' }
+          $checksums = Get-Content "$dir/SHA256SUMS.txt"
+          foreach ($name in @('ladybird-windows-setup.exe',$m.asset,'update.json','update.sig')) {
+            $line = @($checksums | Where-Object { $_ -match ('^[0-9a-fA-F]{64} [ *]' + [regex]::Escape($name) + '$') })
+            if ($line.Count -ne 1 -or (Get-FileHash "$dir/$name" -Algorithm SHA256).Hash -ne $line[0].Substring(0,64)) { throw "Checksum mismatch: $name" }
+          }
+          Write-Host "Verified public signed release and all four asset hashes: $($m.version)"
+          $root = Join-Path $env:LOCALAPPDATA 'LadybirdWindowsDVK'
+          if (Test-Path $root) { throw 'Installer smoke test requires a fresh install' }
+          $childPath = Join-Path $root "versions/$($m.version)/bin/ladybird.exe"
+          $childId = $null
+          try {
+            $p = Start-Process "$dir/ladybird-windows-setup.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "Installer failed: $($p.ExitCode)" }
+            if ((Get-Content "$root/current.txt").Trim() -ne $m.version) { throw 'Installed version differs from signed release' }
+            $launcher = Start-Process "$root/LadybirdWindows.exe" -ArgumentList '--temporary-profile','about:blank' -PassThru
+            for ($i=0; $i -lt 30 -and -not $childId; $i++) {
+              $child = Get-CimInstance Win32_Process -Filter "Name='ladybird.exe'" | Where-Object { $_.ExecutablePath -eq $childPath } | Select-Object -First 1
+              if ($child) { $childId = $child.ProcessId; break }
+              Start-Sleep -Seconds 1
+            }
+            if (-not $childId) { throw 'Launcher did not start installed browser' }
+            Start-Sleep -Seconds 5
+            if (-not (Get-Process -Id $childId -ErrorAction SilentlyContinue)) { throw 'Browser exited after launcher startup' }
+            Write-Host "Installed launcher started the correct browser executable, still alive: PID $childId"
+            # The genuine launcher starts a same-version update check.
+            $marker = Join-Path $root 'last-check.txt'
+            for ($i=0; $i -lt 30 -and -not (Test-Path $marker); $i++) { Start-Sleep -Seconds 1 }
+            if (-not (Test-Path $marker)) { throw 'Launcher update worker did not complete its signed latest check' }
+            if ((Get-Content "$root/current.txt").Trim() -ne $m.version) { throw 'Unexpected same-version change' }
+            Write-Host 'Signed same-version update check passed'
+          } finally {
+            if ($childId) { Stop-Process -Id $childId -Force -ErrorAction SilentlyContinue }
+            Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root + '\',[StringComparison]::OrdinalIgnoreCase) -and $_.Name -ne 'unins000.exe' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            if (Test-Path "$root/unins000.exe") {
+              $un = Start-Process "$root/unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+              if ($un.ExitCode -ne 0) { throw 'Uninstall failed' }
+            }
+          }
