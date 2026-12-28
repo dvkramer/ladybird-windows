@@ -8,7 +8,7 @@ Native Windows x86-64 builds of the independent Ladybird browser, maintained by 
 
 - Windows 10/11, x86-64. No administrator privileges required.
 - Install once and open Ladybird from the Start menu. The launcher checks for verified updates in the background; new versions take effect on the next launch.
-- Prefer a portable copy? [Download the 2026.52.1 ZIP](https://github.com/dvkramer/ladybird-windows/releases/download/2026.52.1-windows/ladybird-2026.52.1-windows-x86_64-unofficial.zip), or find the newest portable ZIP on the [latest release page](https://github.com/dvkramer/ladybird-windows/releases/latest). Extract and run `bin/ladybird.exe`. Portable builds are updated manually.
+- Prefer a portable copy? Download the Windows x64 ZIP from the [latest release](https://github.com/dvkramer/ladybird-windows/releases/latest). Extract it and run `bin/ladybird.exe`. Portable builds are updated manually.
 
 Ladybird is experimental alpha software. This is an independent community distribution, **not affiliated with or endorsed by the Ladybird Browser Initiative**. Windows may warn about unsigned executables; update manifests are cryptographically signed.
 
