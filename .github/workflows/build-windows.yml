@@ -457,7 +457,7 @@ jobs:
   publish:
     name: Sign and publish verified release
     needs: [check-upstream, build]
-    if: needs.check-upstream.outputs.should_build == 'true' && github.event_name == 'workflow_dispatch' && inputs.publish == true
+    if: needs.check-upstream.outputs.should_build == 'true' && (github.event_name == 'schedule' || inputs.publish == true)
     runs-on: ubuntu-latest
     permissions:
       contents: write
