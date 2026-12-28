@@ -502,4 +502,12 @@ jobs:
           tag="$VERSION-windows"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo 'Release exists; not overwriting signed assets'; exit 1; fi
           printf 'Unofficial native Windows x64 build, based on upstream commit %s.\n\nInstall using ladybird-windows-setup.exe for automatic verified updates, or download the portable ZIP. Experimental alpha; not affiliated with Ladybird Browser Initiative. Windows may warn about unsigned executables.\n' "$UPSTREAM_SHA" > notes.md
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --latest --title "Ladybird $VERSION for Windows (unofficial)" --notes-file notes.md dist/*
+          # Keep the updater's Latest pointer monotonic, including manual backfills.
+          existing_tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          highest=$(printf '%s\n' "$existing_tags" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+-windows "Ladybird $VERSION for Windows (unofficial)" --notes-file notes.md dist/*
+ | sed 's/-windows$//' | sort -V | tail -1 || true)
+          latest=--latest
+          if [[ -n "$highest" && "$(printf '%s\n%s\n' "$highest" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]]; then
+            latest=--latest=false
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" "$latest" --title "Ladybird $VERSION for Windows (unofficial)" --notes-file notes.md dist/*
