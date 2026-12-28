@@ -1,18 +1,41 @@
 name: Verify published Windows installer
 on:
   workflow_dispatch:
+  workflow_run:
+    workflows: ['Windows Build']
+    types: [completed]
+    branches: [main]
   push:
     branches: [main]
     paths: ['.github/workflows/verify-published.yml']
 permissions:
   contents: read
+  actions: read
 jobs:
   smoke:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
+      - name: Determine whether this run published a release
+        id: published
+        shell: pwsh
+        env:
+          EVENT: ${{ github.event_name }}
+          BUILD_RUN: ${{ github.event.workflow_run.id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $test = $true
+          if ($env:EVENT -eq 'workflow_run') {
+            $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:BUILD_RUN/jobs" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw 'Could not inspect upstream build jobs' }
+            $test = @($jobs.jobs | Where-Object { $_.name -eq 'Sign and publish verified release' -and $_.conclusion -eq 'success' }).Count -gt 0
+          }
+          "test=$($test.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.published.outputs.test == 'true'
       - name: Verify public downloads and exercise installed launcher
+        if: steps.published.outputs.test == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
