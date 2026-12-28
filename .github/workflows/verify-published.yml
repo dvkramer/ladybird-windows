@@ -51,16 +51,24 @@ jobs:
             $p = Start-Process "$dir/ladybird-windows-setup.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
             if ($p.ExitCode -ne 0) { throw "Installer failed: $($p.ExitCode)" }
             if ((Get-Content "$root/current.txt").Trim() -ne $m.version) { throw 'Installed version differs from signed release' }
-            $launcher = Start-Process "$root/LadybirdWindows.exe" -ArgumentList '--temporary-profile','about:blank' -PassThru
-            for ($i=0; $i -lt 30 -and -not $childId; $i++) {
-              $child = Get-CimInstance Win32_Process -Filter "Name='ladybird.exe'" | Where-Object { $_.ExecutablePath -eq $childPath } | Select-Object -First 1
-              if ($child) { $childId = $child.ProcessId; break }
-              Start-Sleep -Seconds 1
+            # Exercise actual launcher with a headless browser and prove navigation
+            # via an independent HTTP server. GUI interaction is not reliable on every CI desktop.
+            '<!DOCTYPE html><title>Launcher smoke</title><p>Launcher smoke</p>' | Set-Content "$dir/launch-proof.html"
+            $server = Start-Process python -ArgumentList '-m','http.server','18765','--bind','127.0.0.1','--directory',('"' + $dir + '"') -PassThru -RedirectStandardOutput "$dir/http-out.txt" -RedirectStandardError "$dir/http-log.txt"
+            try {
+              for ($i=0; $i -lt 15; $i++) {
+                try { $null = Invoke-WebRequest 'http://127.0.0.1:18765/' -TimeoutSec 2; break } catch { Start-Sleep -Seconds 1 }
+              }
+              $launcher = Start-Process "$root/LadybirdWindows.exe" -ArgumentList '--headless=text','--temporary-profile','http://127.0.0.1:18765/launch-proof.html' -PassThru
+              $launcher.WaitForExit(10000) | Out-Null
+              if (-not $launcher.HasExited -or $launcher.ExitCode -ne 0) { throw 'Installed launcher invocation failed' }
+              for ($i=0; $i -lt 45 -and -not (Select-String -Path "$dir/http-log.txt" -Pattern 'GET /launch-proof.html HTTP/.* 200' -Quiet); $i++) { Start-Sleep -Seconds 1 }
+              Get-Content "$dir/http-log.txt"
+              if (-not (Select-String -Path "$dir/http-log.txt" -Pattern 'GET /launch-proof.html HTTP/.* 200' -Quiet)) { throw 'Browser launched through installer did not load the proof page' }
+              Write-Host 'Actual installed launcher successfully started browser and loaded local page'
+            } finally {
+              Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
             }
-            if (-not $childId) { throw 'Launcher did not start installed browser' }
-            Start-Sleep -Seconds 5
-            if (-not (Get-Process -Id $childId -ErrorAction SilentlyContinue)) { throw 'Browser exited after launcher startup' }
-            Write-Host "Installed launcher started the correct browser executable, still alive: PID $childId"
             # The genuine launcher starts a same-version update check.
             $marker = Join-Path $root 'last-check.txt'
             for ($i=0; $i -lt 30 -and -not (Test-Path $marker); $i++) { Start-Sleep -Seconds 1 }
