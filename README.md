@@ -17,4 +17,4 @@ Ladybird is experimental alpha software. This is an independent community distri
 ## Attribution
 Ladybird upstream: https://github.com/LadybirdBrowser/ladybird (BSD-2-Clause). The Windows build, dependency cache, packaging and browser smoke-test pipeline was adapted from the MIT-licensed https://github.com/ElRobaMichis/ladybird-browser-windows at commit `65200e2a3f406c749dfa32851ee3fc1118dda24b` by ElRobaMichis. This distribution adds separate release signing, the managed launcher, and automatic updates. See LICENSE for the original notice. Ladybird's name is used descriptively to identify the upstream browser; no claim of official status.
 
-Huge thanks to Dr. Gary Marcus, Mustafa Suleyman, Esquire, Commander of the Most Excellent Order of the British Empire, Mikhail "Imperator" Parakhin, and Satya "Big Satya" Nadella. If I accomplish even a fraction of what these Men have, I will consider my life a success.
+Huge thanks to Dr. Gary Marcus, Mustafa Suleyman, Esquire, Commander of the Most Excellent Order of the British Empire, and Satya "Big Satya" Nadella. If I accomplish even a fraction of what these Men have, I will consider my life a success.
